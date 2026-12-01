@@ -498,6 +498,7 @@ public:
         for (const auto& output : compiled_model.outputs()) {
             const auto& names = output.get_names();
             m_has_hidden_states_output |= names.count("hidden_states") > 0;
+            m_has_last_hidden_state_output |= names.count("last_hidden_state") > 0;
             m_has_intermediate_hidden_states_output |= names.count("intermediate_hidden_states") > 0;
             m_has_next_hidden_states_output |= names.count("next_hidden_states") > 0;
         }
@@ -522,10 +523,11 @@ public:
         return m_request;
     }
 
-    /// @brief Exports the "hidden_states" output, as the SDPA pipelines read it, whatever else the model outputs.
-    void use_hidden_states_output() {
-        OPENVINO_ASSERT(m_has_hidden_states_output, "The language model has no hidden_states output to export");
-        m_use_hidden_states_output = true;
+    /// @brief Prefers "hidden_states" for step hooks when present, otherwise uses the default export output.
+    void configure_step_hook_hidden_state_output() {
+        OPENVINO_ASSERT(m_has_hidden_states_output || m_has_next_hidden_states_output || m_has_last_hidden_state_output,
+                        "A step hook requires a hidden_states, next_hidden_states, or last_hidden_state output");
+        m_use_hidden_states_output = m_has_hidden_states_output;
     }
 
     bool is_hidden_state_export_enabled() const {
@@ -1325,8 +1327,8 @@ public:
 private:
     ov::Tensor m_hidden_states;
     ov::Tensor m_intermediate_hidden_states;
-    // Whether model has "hidden_states" vs "last_hidden_state" output name
     bool m_has_hidden_states_output = false;
+    bool m_has_last_hidden_state_output = false;
     // Export "hidden_states" even without "intermediate_hidden_states" (set by a step hook).
     bool m_use_hidden_states_output = false;
     // Whether model has intermediate_hidden_states output (e.g., Qwen3-Omni)

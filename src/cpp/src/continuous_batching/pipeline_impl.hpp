@@ -233,8 +233,7 @@ public:
 
     void step() override;
 
-    /// @brief Installs model-specific step work. The "hidden_states" output is exported for the steps the hook needs.
-    /// @throws ov::Exception if the language model has no "hidden_states" output.
+    /// @brief Installs model-specific step work and configures its hidden-state output.
     void set_step_hook(std::shared_ptr<IStepHook> hook);
 
     /// @brief The token embedding of a model with embedding inputs, else null.

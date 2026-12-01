@@ -1038,7 +1038,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_step_hook(std::shared_ptr<IStepHook> hook) {
     OPENVINO_ASSERT(hook, "A step hook must not be null");
-    m_model_runner->use_hidden_states_output();
+    m_model_runner->configure_step_hook_hidden_state_output();
     m_step_hook = std::move(hook);
 }
 
@@ -1590,7 +1590,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_end_step_state(const S
     OPENVINO_ASSERT(m_step_hook,
                     "Request ", request->get_request_id(), " has step state but the pipeline has no step hook");
     try {
-        m_step_hook->after_remove_request(*state, status);
+        m_step_hook->after_remove_request(*state, request, status);
     } catch (...) {
         if (status == GenerationStatus::FAILED) {
             throw;
