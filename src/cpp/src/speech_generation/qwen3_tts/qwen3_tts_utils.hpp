@@ -27,21 +27,14 @@ namespace genai {
 namespace qwen3_tts {
 
 constexpr const char* TEXT_EMBEDDINGS_NAME = "openvino_text_embeddings.xml";  // projection baked into rows
-constexpr const char* CODEC_DECODER_NAME = "openvino_codec_decoder.xml";      // [B,Q,T] layout, waveform output
 constexpr const char* SPEAKER_ENCODER_NAME = "openvino_speaker_encoder.xml";
 constexpr const char* CODE_PREDICTOR_EMBEDDINGS_NAME = "openvino_code_predictor_embeddings.xml";  // uses 'step' input name
 constexpr const char* TALKER_EMBEDDINGS_NAME = "openvino_talker_embeddings.xml";
 constexpr const char* TALKER_NAME = "openvino_talker_model.xml";  // 4D float attention_mask, last_hidden_state output
 constexpr const char* CODE_PREDICTOR_NAME = "openvino_code_predictor_model.xml";
 constexpr const char* CODEC_ENCODER_NAME = "openvino_codec_encoder.xml";
-
-// Constants used for static-window decoder chunking (NPU/GPU).
-constexpr int64_t DECODER_CHUNK_SIZE = 231;      // effective (non-overlapping) codes fed per chunk
-constexpr int64_t DECODER_LEFT_CONTEXT = 25;     // prior-chunk codes prepended for continuity
-constexpr int64_t DECODER_WINDOW_LEN = DECODER_CHUNK_SIZE + DECODER_LEFT_CONTEXT;  // static decoder window
-constexpr int64_t DECODER_BLEND_FRAMES = 13;      // middle region of DECODER_LEFT_CONTEXT that is cross-faded.
-static_assert(DECODER_LEFT_CONTEXT >= DECODER_BLEND_FRAMES,
-              "DECODER_LEFT_CONTEXT must be >= DECODER_BLEND_FRAMES");
+// Stateful codec decoder (see qwen3_tts_stateful_decoder.hpp).
+constexpr const char* STATEFUL_DECODER_NAME = "openvino_codec_decoder_stateful.xml";
 
 // Component roles used for per-component device routing. Each Qwen3-TTS
 // submodel is a separate IR, so (mirroring the VLM pipeline) the pipeline can
@@ -54,6 +47,7 @@ constexpr const char* TALKER_TEXT_EMBEDDING = "text_embeddings";
 constexpr const char* CODE_PREDICTOR = "code_predictor_model";
 constexpr const char* CODE_PREDICTOR_EMBEDDING = "code_predictor_embeddings";
 constexpr const char* SPEECH_TOKENIZER_DECODER = "codec_decoder";
+constexpr const char* SPEECH_TOKENIZER_DECODER_STATEFUL = "codec_decoder_stateful";
 constexpr const char* SPEECH_TOKENIZER_ENCODER = "codec_encoder";
 constexpr const char* SPEAKER_ENCODER = "speaker_encoder";
 constexpr const char* MEL_PREPROCESS = "mel_preprocess";

@@ -274,6 +274,15 @@ For Qwen3-TTS Base examples above, output is 24 kHz WAV.
 
 Refer to [Supported Models](https://openvinotoolkit.github.io/openvino.genai/docs/supported-models/#speech-generation-models) for model details.
 
+#### Streaming the audio
+
+All three `qwen3_tts.py` variants accept `--stream` to receive the audio in chunks while it is being generated (Qwen3-TTS only). The sample prints the arrival time of each chunk and the time to first audio; the complete waveform is still written to the output WAV file. `--stream_chunk_frames <N>` sets the number of codec frames per chunk (default 4, rounded up to a multiple of 4; one frame is 80 ms of audio).
+```
+python qwen3_tts.py customvoice qwen3_tts_customvoice_ov "Hello from Qwen3 CustomVoice." --speaker ryan --stream --stream_chunk_frames 8
+```
+
+Time to first audio includes one-time costs of the first inference after the pipeline is created (for example GPU kernel and memory setup), so the first request is slower than later ones. Add `--warmup` to run one short untimed `generate()` first, which shows the time to first audio of a steady-state application. An application should do the same once at startup, before serving requests.
+
 # Text-to-speech API usage
 
 ```python

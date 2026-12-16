@@ -23,6 +23,8 @@
 #include "sampling/logit_processor.hpp"
 #include "sampling/logit_transformers.hpp"
 #include "speech_generation/qwen3_tts/mel_preprocess.hpp"
+#include "speech_generation/qwen3_tts/qwen3_tts_audio_streaming.hpp"
+#include "speech_generation/qwen3_tts/qwen3_tts_stateful_decoder.hpp"
 #include "speech_generation/qwen3_tts/qwen3_tts_utils.hpp"
 #include "utils.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
@@ -146,22 +148,17 @@ Qwen3TTSCodecEngine::Qwen3TTSCodecEngine(const std::filesystem::path& models_pat
     m_talker_code_predictor_embedding.set_tensor("step", m_pred_emb_step);
     {
         auto [decoder_device, decoder_properties] = resolve_component_target(device, base_properties, roles::SPEECH_TOKENIZER_DECODER);
-        const auto decoder_path = models_path / CODEC_DECODER_NAME;
-        const bool use_static_decoder = decoder_device.find("NPU") != std::string::npos ||
-                                        decoder_device.find("GPU") != std::string::npos;
-        if (use_static_decoder) {
-            auto decoder_model = ov::genai::utils::singleton_core().read_model(decoder_path);
-            const ov::PartialShape static_codes{1,
-                                                static_cast<int64_t>(m_decoder_num_quantizers),
-                                                static_cast<int64_t>(DECODER_WINDOW_LEN)};
-
-            decoder_model->reshape({{"audio_codes", static_codes}});
-            m_speech_tokenizer_decoder = compile_request(decoder_model, roles::SPEECH_TOKENIZER_DECODER, decoder_device, decoder_properties);
-            m_decoder_static = true;
-        } else {
-            m_speech_tokenizer_decoder = compile_request(decoder_path, roles::SPEECH_TOKENIZER_DECODER, decoder_device, decoder_properties);
-        }
-        m_perf_device[roles::SPEECH_TOKENIZER_DECODER] = device_of(m_speech_tokenizer_decoder, decoder_device);
+        const auto stateful_decoder_path = models_path / STATEFUL_DECODER_NAME;
+        OPENVINO_ASSERT(std::filesystem::exists(stateful_decoder_path),
+                        "Qwen3-TTS needs the stateful codec decoder, but the model directory has no '",
+                        STATEFUL_DECODER_NAME,
+                        "'. Re-export the model with a recent optimum-intel.");
+        m_stateful_decoder = std::make_shared<qwen3_tts::StatefulDecoder>(stateful_decoder_path,
+                                                                          decoder_device,
+                                                                          decoder_properties,
+                                                                          m_decoder_num_quantizers,
+                                                                          m_decoder_upsample);
+        m_perf_device[roles::SPEECH_TOKENIZER_DECODER_STATEFUL] = decoder_device;
     }
 
     const auto speaker_encoder_path = models_path / SPEAKER_ENCODER_NAME;
@@ -1229,119 +1226,35 @@ std::vector<float> Qwen3TTSCodecEngine::decode_speech_tokenizer(const std::vecto
     OPENVINO_ASSERT(codes.size() % m_decoder_num_quantizers == 0,
                     "Qwen codec tensor is malformed: expected [T, num_quantizers] flattening");
 
-    const size_t num_frames = codes.size() / m_decoder_num_quantizers;
+    return decode_with_stateful_decoder(codes, {});
+}
 
-    if (!m_decoder_static) {
-        // Dynamic model: feed the whole [1, num_quantizers, num_frames] sequence in one shot
-        // and take the whole output, exactly like optimum-intel/native HF. The chunked,
-        // padded-window, offset-trimmed path below exists only for the NPU static decoder.
-        ov::Tensor audio_codes(ov::element::i64, ov::Shape{1, m_decoder_num_quantizers, num_frames});
-        int64_t* dst = audio_codes.data<int64_t>();
-        for (size_t t = 0; t < num_frames; ++t) {
-            for (size_t q = 0; q < m_decoder_num_quantizers; ++q) {
-                dst[q * num_frames + t] = codes[t * m_decoder_num_quantizers + q];
-            }
-        }
-
-        m_speech_tokenizer_decoder.set_tensor("audio_codes", audio_codes);
-        run_and_time([&]{ m_speech_tokenizer_decoder.infer(); }, roles::SPEECH_TOKENIZER_DECODER, m_perf_ms, m_perf_calls);
-
-        const auto out = m_speech_tokenizer_decoder.get_tensor("waveform");
-        OPENVINO_ASSERT(out.get_element_type() == ov::element::f32,
-                        "Speech tokenizer decoder output is expected to be f32");
-        const float* out_ptr = out.data<const float>();
-        return std::vector<float>(out_ptr, out_ptr + out.get_size());
+std::vector<float> Qwen3TTSCodecEngine::decode_with_stateful_decoder(const std::vector<int64_t>& codes,
+                                                                    const ov::Tensor& ref_codec_ids) {
+    if (codes.empty()) {
+        return {};
     }
-
-    std::vector<float> chunks_audio;
-    chunks_audio.reserve(num_frames * m_decoder_upsample);
-
-    size_t start = 0;
-    while (start < num_frames) {
-        const size_t end = std::min(start + static_cast<size_t>(DECODER_CHUNK_SIZE), num_frames);
-        const size_t ctx = (start > static_cast<size_t>(DECODER_LEFT_CONTEXT)) ? static_cast<size_t>(DECODER_LEFT_CONTEXT) : start;
-        const size_t chunk_start = start - ctx;
-        const size_t chunk_len = end - chunk_start;
-
-        const size_t src_offset = chunk_start * m_decoder_num_quantizers;
-        const size_t padded_len = static_cast<size_t>(DECODER_WINDOW_LEN);
-        OPENVINO_ASSERT(chunk_len <= padded_len, "Speech tokenizer decoder chunk length exceeds the padded trace length");
-        ov::Tensor audio_codes;
-
-        // New layout [B,Q,T]: always allocate and transpose from frame-major source.
-        audio_codes = ov::Tensor(ov::element::i64, ov::Shape{1, m_decoder_num_quantizers, padded_len});
-        int64_t* dst = audio_codes.data<int64_t>();
-        std::fill_n(dst, m_decoder_num_quantizers * padded_len, int64_t{0});
-        const int64_t* src = codes.data() + src_offset;
-        for (size_t t = 0; t < chunk_len; ++t) {
-            for (size_t q = 0; q < m_decoder_num_quantizers; ++q) {
-                dst[q * padded_len + t] = src[t * m_decoder_num_quantizers + q];
-            }
-        }
-
-        // Fill the rest of the window with real look-ahead codes (if available) instead of
-        // zeros: a real-vs-zero-padded-code boundary confuses the decoder near that edge, so
-        // only the true tail of the whole sequence (no more codes left at all) is ever padded.
-        const size_t lookahead_len = std::min(padded_len - chunk_len, num_frames - end);
-        if (lookahead_len > 0) {
-            const int64_t* lookahead_src = codes.data() + end * m_decoder_num_quantizers;
-            for (size_t t = 0; t < lookahead_len; ++t) {
-                for (size_t q = 0; q < m_decoder_num_quantizers; ++q) {
-                    dst[q * padded_len + (chunk_len + t)] = lookahead_src[t * m_decoder_num_quantizers + q];
-                }
-            }
-        }
-
-        m_speech_tokenizer_decoder.set_tensor("audio_codes", audio_codes);
-        run_and_time([&]{ m_speech_tokenizer_decoder.infer(); }, roles::SPEECH_TOKENIZER_DECODER, m_perf_ms, m_perf_calls);
-        const auto out = m_speech_tokenizer_decoder.get_tensor("waveform");
-        OPENVINO_ASSERT(out.get_element_type() == ov::element::f32,
-                        "Speech tokenizer decoder output is expected to be f32");
-
-        const float* out_ptr = out.data<const float>();
-        const size_t out_size = out.get_size();
-        const size_t valid_samples = chunk_len * m_decoder_upsample;
-        OPENVINO_ASSERT(valid_samples <= out_size,
-                        "Speech tokenizer decoder produced fewer samples than the chunk's real code length");
-        const size_t context_samples = ctx * m_decoder_upsample;
-
-        // Split the ctx-frame overlap into three zones so each chunk gets a region where it is
-        // fully trusted, mirrored around a middle blend zone: the first (oldest) left_drop frames
-        // keep the previous chunk's decode untouched (this chunk's decode of them has too little
-        // left-side context), the last (nearest the boundary) right_drop frames take this chunk's
-        // decode outright (the previous chunk's decode of them had no right-side context), and
-        // blend_frames in between are linearly crossfaded.
-        const size_t blend_frames = std::min<size_t>(static_cast<size_t>(DECODER_BLEND_FRAMES), ctx);
-        const size_t leftover_frames = ctx - blend_frames;
-        const size_t left_drop_frames = (leftover_frames + 1) / 2;
-        const size_t right_drop_frames = leftover_frames - left_drop_frames;
-        const size_t blend_samples = blend_frames * m_decoder_upsample;
-        const size_t right_drop_samples = right_drop_frames * m_decoder_upsample;
-
-        if (blend_samples > 0 && chunks_audio.size() >= blend_samples + right_drop_samples) {
-            const size_t blend_start_local = context_samples - blend_samples - right_drop_samples;
-            float* blend_tail = chunks_audio.data() + (chunks_audio.size() - blend_samples - right_drop_samples);
-            for (size_t i = 0; i < blend_samples; ++i) {
-                // Closed-interval ramp: the last blended sample is fully this chunk's own
-                // regeneration, the first is fully the previous chunk's already-appended output.
-                const float w = (blend_samples > 1) ? static_cast<float>(i) / static_cast<float>(blend_samples - 1)
-                                                     : 1.0f;
-                blend_tail[i] = blend_tail[i] * (1.0f - w) + out_ptr[blend_start_local + i] * w;
-            }
-        }
-        if (right_drop_samples > 0 && chunks_audio.size() >= right_drop_samples) {
-            float* new_tail = chunks_audio.data() + (chunks_audio.size() - right_drop_samples);
-            std::copy_n(out_ptr + (context_samples - right_drop_samples), right_drop_samples, new_tail);
-        }
-
-        chunks_audio.insert(chunks_audio.end(),
-                            out_ptr + static_cast<std::ptrdiff_t>(context_samples),
-                            out_ptr + static_cast<std::ptrdiff_t>(valid_samples));
-
-        start = end;
+    // Same machinery as streaming, run to completion: all reference frames prime the state (the cache makes this free
+    // for a reference that was already used), generated frames are decoded block by block and the tail is flushed.
+    const size_t groups = m_ids.num_code_groups;
+    qwen3_tts::AudioChunker chunker(*this, 1, ref_codec_ids);
+    std::vector<int64_t> frame(groups);
+    for (size_t i = 0; i < codes.size() / groups; ++i) {
+        std::copy(codes.begin() + i * groups, codes.begin() + (i + 1) * groups, frame.begin());
+        chunker.push_frame(frame);
     }
+    return chunker.flush();
+}
 
-    return chunks_audio;
+std::unique_ptr<qwen3_tts::StatefulDecoderSession> Qwen3TTSCodecEngine::create_stateful_session() {
+    if (!m_stateful_decoder) {
+        return nullptr;
+    }
+    return std::make_unique<qwen3_tts::StatefulDecoderSession>(m_stateful_decoder, [this](double ms) {
+        std::lock_guard<std::mutex> lock(m_perf_mutex);
+        m_perf_ms[roles::SPEECH_TOKENIZER_DECODER_STATEFUL] += ms;
+        ++m_perf_calls[roles::SPEECH_TOKENIZER_DECODER_STATEFUL];
+    });
 }
 
 std::vector<bool> Qwen3TTSCodecEngine::compute_suppress_tokens() const {
@@ -1646,28 +1559,9 @@ std::vector<float> Qwen3TTSCodecEngine::decode_speech_tokenizer_with_reference(
                     ", got ",
                     ref_groups);
 
-    std::vector<int64_t> codes;
-    const int64_t* ref_ptr = ref_codec_ids.data<const int64_t>();
-    codes.reserve(ref_frames * ref_groups + generated_codes.size());
-    for (size_t frame = 0; frame < ref_frames; ++frame) {
-        for (size_t group = 0; group < ref_groups; ++group) {
-            codes.push_back(ref_ptr[frame * ref_groups + group]);
-        }
-    }
-    codes.insert(codes.end(), generated_codes.begin(), generated_codes.end());
-
-    std::vector<float> waveform = decode_speech_tokenizer(codes);
-    const size_t generated_frames = generated_codes.size() / m_ids.num_code_groups;
-    const size_t total_frames = ref_frames + generated_frames;
-    const size_t cut_samples = static_cast<size_t>(
-        (static_cast<double>(ref_frames) / static_cast<double>(std::max<size_t>(total_frames, 1))) *
-        static_cast<double>(waveform.size()));
-    if (cut_samples >= waveform.size()) {
-        waveform.clear();
-    } else {
-        waveform.erase(waveform.begin(), waveform.begin() + static_cast<std::ptrdiff_t>(cut_samples));
-    }
-    return waveform;
+    // The decoder state is primed with the reference codes (reused across calls, see AudioChunker) and the reference
+    // audio is never produced, so no proportional cut is needed.
+    return decode_with_stateful_decoder(generated_codes, ref_codec_ids);
 }
 
 Qwen3TTSCodecEngine::PrefillResult Qwen3TTSCodecEngine::build_prefill(const ov::Tensor& input_ids_tensor,
