@@ -17,6 +17,7 @@ def main():
     parser.add_argument("model_dir", help="Path to the Qwen3-ASR model directory")
     parser.add_argument("wav_file_path", help="Path to the WAV file")
     parser.add_argument("device", nargs="?", default="CPU", help="Device to run the model on (default: CPU)")
+    parser.add_argument("language", nargs="?", help="Language to transcribe, e.g. English (default: auto-detect)")
     args = parser.parse_args()
 
     pipe = openvino_genai.ASRPipeline(args.model_dir, args.device)
@@ -24,6 +25,8 @@ def main():
     # Each decode pass is capped, so a pass cannot run for long if the model repeats itself.
     generation_config = pipe.get_generation_config()
     generation_config.max_new_tokens = 32
+    if args.language:
+        generation_config.language = args.language
 
     session = openvino_genai.ASRStreamingSession(pipe, generation_config=generation_config)
 

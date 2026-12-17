@@ -11,19 +11,23 @@
 #include "openvino/genai/automatic_speech_recognition/pipeline.hpp"
 
 int main(int argc, char* argv[]) try {
-    if (argc < 3 || argc > 4) {
-        throw std::runtime_error(std::string{"Usage: "} + argv[0] + " <MODEL_DIR> \"<WAV_FILE_PATH>\" <DEVICE>");
+    if (argc < 3 || argc > 5) {
+        throw std::runtime_error(std::string{"Usage: "} + argv[0] +
+                                 " <MODEL_DIR> \"<WAV_FILE_PATH>\" [DEVICE] [LANGUAGE]");
     }
 
     std::filesystem::path models_path = argv[1];
     std::string wav_file_path = argv[2];
-    std::string device = (argc == 4) ? argv[3] : "CPU";  // Default to CPU if no device is provided
+    std::string device = (argc >= 4) ? argv[3] : "CPU";  // Default to CPU if no device is provided
 
     ov::genai::ASRPipeline pipeline(models_path, device);
 
     // Each decode pass is capped, so a pass cannot run for long if the model repeats itself.
     ov::genai::ASRGenerationConfig generation_config = pipeline.get_generation_config();
     generation_config.max_new_tokens = 32;
+    if (argc == 5) {
+        generation_config.language = argv[4];  // Without it, the language is detected.
+    }
 
     ov::genai::ASRStreamingSession session(pipeline, ov::genai::ASRStreamingConfig{}, generation_config);
 

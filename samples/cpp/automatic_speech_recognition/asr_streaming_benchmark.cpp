@@ -187,13 +187,15 @@ int main(int argc, char* argv[]) try {
                                  " <MODEL_DIR> <WAV_FILE> [--device DEVICE] [--chunk-size-sec SEC] [--block-ms MS] "
                                  "[--window-max-chunk-num N] [--window-rollback-chunk-num N] [--warmup-pass-num N] "
                                  "[--context-rollback-token-num N] [--streaming-max-new-tokens N] "
-                                 "[--attention-backend PA|SDPA]");
+                                 "[--attention-backend PA|SDPA] [--language LANGUAGE] [--offline-max-new-tokens N]");
     }
 
     const std::filesystem::path models_path = argv[1];
     const std::string wav_file = argv[2];
     std::string device = "CPU";
     size_t block_ms = 500;
+    std::string language;
+    size_t offline_max_new_tokens = 0;  // 0 keeps the model's default.
     ov::AnyMap properties;
     ov::genai::ASRStreamingConfig streaming_config;
     // Each streaming pass transcribes a window of audio, so its output is much shorter than a whole-file transcript.
@@ -221,6 +223,10 @@ int main(int argc, char* argv[]) try {
             streaming_config.context_rollback_token_num = std::stoul(value);
         } else if (arg == "--streaming-max-new-tokens") {
             streaming_max_new_tokens = std::stoul(value);
+        } else if (arg == "--offline-max-new-tokens") {
+            offline_max_new_tokens = std::stoul(value);
+        } else if (arg == "--language") {
+            language = value;
         } else if (arg == "--attention-backend") {
             properties["ATTENTION_BACKEND"] = value;
         } else {
@@ -234,12 +240,22 @@ int main(int argc, char* argv[]) try {
 
     ov::genai::ASRGenerationConfig generation_config = pipeline.get_generation_config();
     generation_config.max_new_tokens = streaming_max_new_tokens;
+    if (!language.empty()) {
+        generation_config.language = language;
+    }
 
     const StreamReport report = transcribe(pipeline, streaming_config, generation_config, audio, block_samples);
 
     // Offline baseline: the whole file in one generate() call, which can only start once the speech has ended.
     const auto offline_start = Clock::now();
-    const ov::genai::ASRDecodedResults offline = pipeline.generate(audio);
+    ov::genai::ASRGenerationConfig offline_config = pipeline.get_generation_config();
+    if (!language.empty()) {
+        offline_config.language = language;
+    }
+    if (offline_max_new_tokens != 0) {
+        offline_config.max_new_tokens = offline_max_new_tokens;
+    }
+    const ov::genai::ASRDecodedResults offline = pipeline.generate(audio, offline_config);
     const double offline_ms = ms_since(offline_start);
 
     print_summary(report, static_cast<float>(audio.size()) / SAMPLE_RATE, offline_ms, offline.texts.at(0));

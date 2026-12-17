@@ -289,6 +289,8 @@ while (result := session.read()) is not None:  # remaining audio; the last resul
 python asr_streaming.py qwen3-asr-ov how_are_you_doing_today.wav
 ```
 
+An optional last argument forces the language, for example `python asr_streaming.py qwen3-asr-ov how_are_you_doing_today.wav CPU English`. Otherwise the language is detected.
+
 ### Streaming benchmark
 
 [`asr_streaming_benchmark.py`](asr_streaming_benchmark.py) is a longer sample that exposes the streaming options and reports latency. Audio comes from the microphone, or from a WAV file fed at real-time speed.
@@ -313,7 +315,9 @@ Streaming options, which set the matching `ASRStreamingConfig` fields:
 - `--warmup-pass-num`: the first decode passes never commit text; the pass right after also runs prefix-free. Must be less than `--window-max-chunk-num` when the latter is nonzero.
 - `--context-rollback-token-num`: tokens at the tail of each pass treated as unstable and excluded from committed text.
 
-`--streaming-max-new-tokens` sets `max_new_tokens` of the `ASRGenerationConfig` used by the streaming session (default: 32). The offline baseline keeps the model's default.
+`--language` forces the language instead of detecting it.
+
+`--streaming-max-new-tokens` sets `max_new_tokens` of the `ASRGenerationConfig` used by the streaming session (default: 32). The offline baseline keeps the model's default unless `--offline-max-new-tokens` is set.
 
 Audio is pushed to the session in blocks of `--block-ms` milliseconds (default: 500). This only sets how the sample delivers audio. Decode passes still run once `--chunk-size-sec` of new audio is buffered.
 

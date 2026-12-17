@@ -221,6 +221,12 @@ def main():
         default=32,
         help="Maximum number of new tokens per streaming decode pass (default: %(default)s)",
     )
+    parser.add_argument(
+        "--offline-max-new-tokens",
+        type=int,
+        help="Maximum number of new tokens of the offline baseline (default: the model's default)",
+    )
+    parser.add_argument("--language", help="Language to transcribe, e.g. English (default: auto-detect)")
     parser.add_argument("--wav", help="WAV file. If omitted, microphone input is used")
     parser.add_argument("--duration", type=float, default=10.0, help="Microphone capture duration in seconds")
     parser.add_argument("--block-ms", type=int, default=500, help="Size of pushed audio blocks in milliseconds")
@@ -239,6 +245,8 @@ def main():
     # Each streaming pass transcribes a window of audio, so its output is much shorter than a whole-file transcript.
     generation_config = pipe.get_generation_config()
     generation_config.max_new_tokens = args.streaming_max_new_tokens
+    if args.language:
+        generation_config.language = args.language
 
     block_size = max(1, args.block_ms * SAMPLE_RATE // 1000)
     if args.wav is None:
@@ -252,7 +260,12 @@ def main():
 
     # Offline baseline: the whole audio in one generate() call, which can only start once the speech has ended.
     offline_start = time.perf_counter()
-    offline = pipe.generate(audio.tolist())
+    offline_kwargs = {}
+    if args.language:
+        offline_kwargs["language"] = args.language
+    if args.offline_max_new_tokens:
+        offline_kwargs["max_new_tokens"] = args.offline_max_new_tokens
+    offline = pipe.generate(audio.tolist(), **offline_kwargs)
     offline_ms = (time.perf_counter() - offline_start) * 1000
 
     print_summary(report, len(audio) / SAMPLE_RATE, offline_ms, offline.texts[0])

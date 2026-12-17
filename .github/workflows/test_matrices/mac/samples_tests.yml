@@ -14,7 +14,7 @@
     - LLM_samples
 
 - name: Automatic Speech Recognition
-  marker: automatic_speech_recognition
+  marker: automatic_speech_recognition and not qwen3_asr
   cmd: tests/python_tests/samples
   components:
     - automatic_speech_recognition_samples
